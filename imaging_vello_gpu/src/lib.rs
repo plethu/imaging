@@ -223,6 +223,7 @@ mod image_registry;
 mod luminance;
 mod scene;
 mod scene_sink;
+mod uncached_glyphs;
 mod wgpu_support;
 
 use image_registry::{ImageRegistry, ImageTexture, ImageTextureBinding};
@@ -1134,6 +1135,87 @@ mod tests {
         let mut scene = Scene::new();
         Painter::new(&mut scene).fill_rect(Rect::new(0.0, 0.0, 8.0, 8.0), &brush);
         renderer.encode_scene(&scene, 8, 8).unwrap()
+    }
+
+    #[test]
+    fn glyphs_that_cant_be_drawn_are_left_blank() {
+        const JOINER: u32 = 1;
+        const FIRE: u32 = 2;
+        const FACE: u32 = 3;
+        const PNG: &[u8] = b"\x89PNG";
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+        let mut data = include_bytes!("../../test_assets/fonts/NotoColorEmoji-test.ttf").to_vec();
+        let last = data.windows(PNG.len()).rposition(|bytes| bytes == PNG);
+        data[last.unwrap()] = 0;
+        let font = peniko::FontData::new(Blob::from(data), 0);
+        let mut draw = |ids: &[u32]| {
+            let mut scene = Scene::new();
+            Painter::new(&mut scene)
+                .glyphs(&font, Color::BLACK)
+                .transform(kurbo::Affine::translate((8.0, 24.0)))
+                .fill_glyphs(
+                    ids.iter()
+                        .map(|&id| imaging::record::Glyph { id, x: 0.0, y: 0.0 }),
+                );
+            renderer.render_source(&mut &scene, 32, 32).unwrap().data
+        };
+        let fire = draw(&[FIRE]);
+        assert!(fire.iter().any(|&channel| channel > 0));
+        assert_eq!(draw(&[JOINER, FACE, FIRE]), fire);
+        assert!(draw(&[FACE, JOINER]).iter().all(|&channel| channel == 0));
+    }
+
+    #[test]
+    fn bitmap_glyphs_match_vello_cpu_under_every_transform() {
+        use imaging::GlyphPixelSnap;
+        use imaging_vello_cpu::VelloCpuRenderer;
+        use kurbo::Affine;
+
+        const SIZE: u32 = 96;
+        const EMOJI: u32 = 2;
+        // GPUs filter each in their own way. The most seen is 5, on llvmpipe.
+        const TOLERANCE: u8 = 8;
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+        let mut reference = VelloCpuRenderer::new(SIZE, SIZE).unwrap();
+        let data = include_bytes!("../../test_assets/fonts/NotoColorEmoji-test.ttf");
+        let font = peniko::FontData::new(Blob::new(Arc::new(data)), 0);
+        for (transform, glyph_transform) in [
+            (Affine::IDENTITY, None),
+            (Affine::rotate(1.0), None),
+            (Affine::FLIP_Y, None),
+            (Affine::skew(-0.3, 0.0), None),
+            (Affine::IDENTITY, Some(Affine::rotate(-1.0))),
+        ] {
+            let mut scene = Scene::new();
+            let mut painter = Painter::new(&mut scene);
+            painter.fill_rect(Rect::new(0.0, 0.0, SIZE.into(), SIZE.into()), Color::WHITE);
+            painter
+                .glyphs(&font, Color::BLACK)
+                .font_size(32.0)
+                .pixel_snap(GlyphPixelSnap::Hinted)
+                .transform(Affine::translate((48.0, 48.0)) * transform)
+                .glyph_transform(glyph_transform)
+                .fill_glyphs([imaging::record::Glyph {
+                    id: EMOJI,
+                    x: 0.0,
+                    y: 0.0,
+                }]);
+            let drawn = renderer.render_source(&mut &scene, SIZE, SIZE).unwrap();
+            let expected = reference.render_source(&mut &scene, SIZE, SIZE).unwrap();
+            assert!(expected.data.iter().any(|&channel| channel < 100));
+            let differences = drawn.data.iter().zip(expected.data.iter());
+            let largest = differences.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(
+                largest <= TOLERANCE,
+                "{largest} under {transform:?} {glyph_transform:?}"
+            );
+        }
+        // A bitmap is decoded anew for each scene, so none may be kept for the next one.
+        assert_eq!(renderer.state.image_registry.bytes_used(), 0);
     }
 
     #[test]

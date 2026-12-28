@@ -91,7 +91,9 @@ use imaging::{
     },
 };
 use kurbo::{Affine, Shape as _};
-use peniko::{BlendMode, Brush, Fill, ImageData};
+use peniko::{BlendMode, Brush, Fill, FontData, ImageData};
+use skrifa::FontRef;
+use skrifa::raw::TableProvider as _;
 use vello_common::filter_effects::{EdgeMode, Filter as VelloFilter, FilterPrimitive};
 use vello_common::paint::{Image as VelloImage, ImageSource};
 pub use vello_cpu::HintCacheConfig;
@@ -583,7 +585,7 @@ impl VelloCpuRenderer {
                 builder.stroke_glyphs(glyphs.iter().copied())
             }
         };
-        if result.is_err() {
+        if result.is_err_and(|skipped| !can_leave_blank(&skipped, glyph_run.font, &glyphs)) {
             self.set_error_once(Error::Internal("glyph rendering failed"));
         }
     }
@@ -803,6 +805,26 @@ fn unpremultiply_channel(channel: u8, alpha: u8) -> u8 {
 
     let value = (u32::from(channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha);
     u8::try_from(value.min(u32::from(u8::MAX))).expect("unpremultiplied channel must fit in u8")
+}
+
+/// Whether the glyphs that Glifo skipped in a run can be left blank, for either Vello backend.
+///
+/// They can if the font has nothing to draw for them, as emoji fonts do for spaces and joiners, or
+/// if it has a damaged bitmap or one of an unsupported kind. Glifo has drawn the others by then. It is
+/// an error to ask for a glyph that the font doesn't have, or for a PNG in a build that can't read them.
+#[must_use]
+pub fn can_leave_blank(
+    skipped: &glifo::GlyphRenderError,
+    font: &FontData,
+    glyphs: &[glifo::Glyph],
+) -> bool {
+    let has_every_glyph = || {
+        let font = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+        let count = u32::from(font.maxp().ok()?.num_glyphs());
+        Some(glyphs.iter().all(|glyph| glyph.id < count))
+    };
+    skipped.first_skipped.reason != glifo::GlyphSkipReason::PngSupportDisabled
+        && has_every_glyph().unwrap_or(false)
 }
 
 /// One native layer in the Vello CPU and GPU realization of group filters.
@@ -1434,7 +1456,7 @@ mod tests {
 
     #[test]
     fn render_reports_unrenderable_glyphs() {
-        let font = peniko::FontData::new(
+        let font = FontData::new(
             peniko::Blob::new(Arc::new(include_bytes!(
                 "../../test_assets/fonts/NotoSans-Regular.ttf"
             ))),
@@ -1452,6 +1474,30 @@ mod tests {
             renderer.finish(),
             Err(Error::Internal("glyph rendering failed"))
         ));
+    }
+
+    #[test]
+    fn glyphs_with_nothing_to_draw_are_left_blank() {
+        const JOINER: u32 = 1;
+        const EMOJI: u32 = 2;
+        let data = include_bytes!("../../test_assets/fonts/NotoColorEmoji-test.ttf");
+        let font = FontData::new(peniko::Blob::new(Arc::new(data)), 0);
+        let mut renderer = VelloCpuRenderer::new(64, 32).unwrap();
+        let mut draw = |ids: &[u32]| {
+            let mut scene = Scene::new();
+            Painter::new(&mut scene)
+                .glyphs(&font, Color::BLACK)
+                .transform(Affine::translate((8.0, 24.0)))
+                .fill_glyphs(
+                    ids.iter()
+                        .map(|&id| imaging::record::Glyph { id, x: 0.0, y: 0.0 }),
+                );
+            renderer.render_scene(&scene, 64, 32).unwrap()
+        };
+        let emoji = draw(&[EMOJI]);
+        assert!(emoji.data.iter().any(|&channel| channel > 0));
+        assert_eq!(draw(&[JOINER, EMOJI, JOINER]).data, emoji.data);
+        assert!(draw(&[JOINER]).data.iter().all(|&channel| channel == 0));
     }
 
     #[test]

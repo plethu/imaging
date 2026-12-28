@@ -6,6 +6,7 @@ use crate::{
     VelloGpuRenderer, VelloGpuScene,
     image_registry::{ImageTexture, ImageUploadSession},
     luminance::LuminanceMask,
+    uncached_glyphs::{GlyphScene, UncachedGlyphBackend, has_bitmaps},
 };
 use glifo::Glyph as VelloGlyph;
 use imaging::{
@@ -13,7 +14,7 @@ use imaging::{
     GlyphStyle, GroupRef, MaskMode, PaintSink, StrokeRef,
     record::{ContextNote, Scene, replay_transformed},
 };
-use imaging_vello_cpu::{FilterLayer, filter_layers};
+use imaging_vello_cpu::{FilterLayer, can_leave_blank, filter_layers};
 use kurbo::{Affine, Shape as _};
 use peniko::{Brush, ImageBrush};
 use std::collections::HashMap;
@@ -70,66 +71,9 @@ enum LayerFrame {
 }
 
 enum SceneSinkResources<'a> {
+    // A standalone sink records glyph outlines without allocating renderer-owned atlas resources.
     Owned(Box<glifo::GlyphPrepCache>),
     Borrowed(&'a mut vello_gpu::Resources),
-}
-
-// A standalone sink records glyph outlines without allocating renderer-owned atlas resources.
-struct UncachedGlyphBackend<'a> {
-    scene: &'a mut vello_gpu::Scene,
-    cache: &'a mut glifo::GlyphPrepCache,
-}
-
-impl<'a> glifo::GlyphRunBackend<'a> for UncachedGlyphBackend<'a> {
-    fn atlas_cache(self, _enabled: bool) -> Self {
-        self
-    }
-
-    fn fill_glyphs<G>(
-        self,
-        run: glifo::GlyphRun<'a>,
-        glyphs: G,
-    ) -> Result<(), glifo::GlyphRenderError>
-    where
-        G: Iterator<Item = VelloGlyph> + Clone,
-    {
-        run.build(glyphs, self.cache.as_mut(), glifo::AtlasCacher::Disabled)
-            .fill_glyphs(self.scene)
-    }
-
-    fn stroke_glyphs<G>(
-        self,
-        run: glifo::GlyphRun<'a>,
-        glyphs: G,
-    ) -> Result<(), glifo::GlyphRenderError>
-    where
-        G: Iterator<Item = VelloGlyph> + Clone,
-    {
-        let mut run = run.build(glyphs, self.cache.as_mut(), glifo::AtlasCacher::Disabled);
-        let stroke = self.scene.stroke().clone();
-        let mut adjusted = stroke.clone();
-        adjusted.width *= run.stroke_adjustment();
-        self.scene.set_stroke(adjusted);
-        let result = run.stroke_glyphs(self.scene);
-        self.scene.set_stroke(stroke);
-        result
-    }
-
-    fn render_decoration<G>(
-        self,
-        run: glifo::GlyphRun<'a>,
-        glyphs: G,
-        x_range: core::ops::RangeInclusive<f32>,
-        baseline_y: f32,
-        offset: f32,
-        size: f32,
-        buffer: f32,
-    ) where
-        G: Iterator<Item = VelloGlyph> + Clone,
-    {
-        run.build(glyphs, self.cache.as_mut(), glifo::AtlasCacher::Disabled)
-            .render_decoration(x_range, baseline_y, offset, size, buffer, self.scene);
-    }
 }
 
 impl Drop for VelloGpuSceneSink<'_> {
@@ -336,14 +280,14 @@ impl<'a> VelloGpuSceneSink<'a> {
     }
 
     fn retain_texture(&mut self, binding: Arc<ImageTexture>) -> ImageSource {
-        let may_have_transparency = binding.may_have_transparency;
+        let source = binding.source();
         let id = binding.id;
         // Adjacent draws often share a tile or sprite sheet.
         if self.last_texture != Some(id) {
             self.images.entry(id).or_insert(binding);
             self.last_texture = Some(id);
         }
-        ImageSource::external_texture(id, TextureRegion::Full, may_have_transparency)
+        source
     }
 
     fn geometry_to_path(&self, geom: GeometryRef<'_>) -> kurbo::BezPath {
@@ -416,7 +360,7 @@ impl<'a> VelloGpuSceneSink<'a> {
             GlyphStyle::Stroke(stroke) => self.scene.set_stroke(stroke.clone()),
         }
         let result = match &mut self.resources {
-            SceneSinkResources::Borrowed(resources) => {
+            SceneSinkResources::Borrowed(resources) if !has_bitmaps(glyph_run.font) => {
                 let builder = self
                     .scene
                     .glyph_run(resources, glyph_run.font)
@@ -437,13 +381,19 @@ impl<'a> VelloGpuSceneSink<'a> {
                     GlyphStyle::Stroke(_) => builder.stroke_glyphs(glyphs.iter().copied()),
                 }
             }
-            SceneSinkResources::Owned(cache) => {
+            resources => {
+                let mut cache_for_run = glifo::GlyphPrepCache::default();
+                let cache = match resources {
+                    SceneSinkResources::Owned(cache) => cache.as_mut(),
+                    SceneSinkResources::Borrowed(_) => &mut cache_for_run,
+                };
+                let mut scene = GlyphScene::new(self.scene, self.image_upload.as_mut());
                 let builder = glifo::GlyphRunBuilder::new(
                     glyph_run.font.clone(),
                     glyph_run.transform,
                     glyph_run.brush_transform.unwrap_or(Affine::IDENTITY),
                     UncachedGlyphBackend {
-                        scene: self.scene,
+                        scene: &mut scene,
                         cache,
                     },
                 )
@@ -459,13 +409,22 @@ impl<'a> VelloGpuSceneSink<'a> {
                 } else {
                     builder
                 };
-                match glyph_run.style {
+                let result = match glyph_run.style {
                     GlyphStyle::Fill => builder.fill_glyphs(glyphs.iter().copied()),
                     GlyphStyle::Stroke(_) => builder.stroke_glyphs(glyphs.iter().copied()),
+                };
+                match scene.finish() {
+                    Ok(textures) => {
+                        for texture in textures {
+                            self.retain_texture(texture);
+                        }
+                    }
+                    Err(error) => self.set_error_once(error),
                 }
+                result
             }
         };
-        if result.is_err() {
+        if result.is_err_and(|skipped| !can_leave_blank(&skipped, glyph_run.font, &glyphs)) {
             self.set_error_once(Error::Internal("glyph rendering failed"));
         }
     }
@@ -1001,6 +960,22 @@ mod tests {
             sink.finish(),
             Err(Error::Internal("glyph rendering failed"))
         ));
+    }
+
+    #[test]
+    fn scene_sink_without_a_renderer_rejects_bitmap_glyphs() {
+        let data = include_bytes!("../../test_assets/fonts/NotoColorEmoji-test.ttf");
+        let font = peniko::FontData::new(Blob::new(Arc::new(data)), 0);
+        let mut scene = VelloGpuScene::new(32, 32).unwrap();
+        let mut sink = VelloGpuSceneSink::new(&mut scene);
+        imaging::Painter::new(&mut sink)
+            .glyphs(&font, peniko::Color::BLACK)
+            .fill_glyphs([record::Glyph {
+                id: 2,
+                x: 0.0,
+                y: 0.0,
+            }]);
+        assert!(matches!(sink.finish(), Err(Error::UnsupportedImageBrush)));
     }
 
     #[test]
