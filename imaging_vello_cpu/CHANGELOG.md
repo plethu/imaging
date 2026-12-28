@@ -12,6 +12,15 @@ The latest release notes for `imaging_vello_cpu` are for [0.0.4](#004-2026-12-14
 
 ## [Unreleased]
 
+### Added
+
+- `can_leave_blank` tells whether the glyphs that Glifo skipped are an error, for both Vello backends.
+
+### Fixed
+
+- Leave glyphs that a font has nothing to draw for blank, such as joiners in emoji fonts, instead of
+  failing the scene. A glyph that the font doesn't have is still an error.
+
 ## [0.0.4][] (2026-12-14)
 
 This release has an [MSRV][] of 1.92.
