@@ -93,7 +93,7 @@ use imaging::{
 use kurbo::{Affine, Shape as _};
 use peniko::{BlendMode, Brush, Fill, FontData, ImageData};
 use skrifa::FontRef;
-use skrifa::raw::TableProvider as _;
+use skrifa::raw::{ReadError, TableProvider as _};
 use vello_common::filter_effects::{EdgeMode, Filter as VelloFilter, FilterPrimitive};
 use vello_common::paint::{Image as VelloImage, ImageSource};
 pub use vello_cpu::HintCacheConfig;
@@ -110,6 +110,8 @@ pub enum Error {
     DimensionsTooLarge,
     /// The source failed shared paint validation.
     InvalidSource(ValidateError),
+    /// The glyph run's font data or font index could not be read.
+    InvalidFont(ReadError),
     /// This renderer cannot sample externally bound images.
     UnsupportedExternalImage,
     /// A filter configuration could not be translated.
@@ -126,6 +128,7 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidSource(err) => core::fmt::Display::fmt(err, f),
+            Self::InvalidFont(err) => write!(f, "invalid glyph run font: {err}"),
             Self::UnsupportedExternalImage => {
                 core::fmt::Display::fmt(&RenderUnsupportedError::ExternalImage, f)
             }
@@ -144,6 +147,7 @@ impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidSource(error) => Some(error),
+            Self::InvalidFont(error) => Some(error),
             Self::Pattern(error) => Some(error),
             _ => None,
         }
@@ -522,6 +526,11 @@ impl VelloCpuRenderer {
         mut glyph_run: GlyphRunRef<'_>,
         glyphs: &mut dyn Iterator<Item = imaging::record::Glyph>,
     ) {
+        if let Err(error) = FontRef::from_index(glyph_run.font.data.as_ref(), glyph_run.font.index)
+        {
+            self.set_error_once(Error::InvalidFont(error));
+            return;
+        }
         let Some(paint) = self.brush_to_paint(
             glyph_run.brush,
             glyph_run.transform,
@@ -1452,6 +1461,41 @@ mod tests {
         let image = renderer.render_scene(&scene, 64, 64).unwrap();
         assert_eq!(image.width, 64);
         assert_eq!(image.height, 64);
+    }
+
+    #[test]
+    fn render_reports_out_of_range_font_index() {
+        let font = FontData::new(
+            peniko::Blob::new(Arc::new(include_bytes!(
+                "../../test_assets/fonts/NotoSans-Regular.ttf"
+            ))),
+            1,
+        );
+        assert!(matches!(
+            render_glyph_with_font(&font),
+            Err(Error::InvalidFont(ReadError::InvalidCollectionIndex(1)))
+        ));
+    }
+
+    #[test]
+    fn render_reports_invalid_font_data() {
+        let font = FontData::new(peniko::Blob::new(Arc::new([])), 0);
+        assert!(matches!(
+            render_glyph_with_font(&font),
+            Err(Error::InvalidFont(_))
+        ));
+    }
+
+    fn render_glyph_with_font(font: &FontData) -> Result<(), Error> {
+        let mut renderer = VelloCpuRenderer::new(32, 32).unwrap();
+        Painter::new(&mut renderer)
+            .glyphs(font, Color::BLACK)
+            .fill_glyphs([imaging::record::Glyph {
+                id: 0,
+                x: 0.0,
+                y: 0.0,
+            }]);
+        renderer.finish().map(|_| ())
     }
 
     #[test]

@@ -18,17 +18,11 @@ use imaging::{GlyphRunRef, GlyphStyle};
 use imaging_vello_cpu::can_leave_blank;
 use kurbo::{Affine, BezPath, Diagonal2, Rect};
 use peniko::color::{AlphaColor, Srgb};
-use peniko::{BlendMode, Color, FontData, ImageSampler};
-use skrifa::{FontRef, MetadataProvider as _};
+use peniko::{BlendMode, Color, ImageSampler};
+use skrifa::FontRef;
 use std::sync::Arc;
 use vello_common::paint::{Image, ImageSource, PaintType, Tint};
 use vello_gpu::Scene;
-
-/// Whether a font keeps any of its glyphs as bitmaps.
-pub(crate) fn has_bitmaps(font: &FontData) -> bool {
-    FontRef::from_index(font.data.as_ref(), font.index)
-        .is_ok_and(|font| font.bitmap_strikes().format().is_some())
-}
 
 /// A scene that takes the bitmaps of glyphs as textures.
 pub(crate) struct GlyphScene<'a, 'b> {
@@ -56,13 +50,13 @@ impl<'a, 'b> GlyphScene<'a, 'b> {
         &mut self,
         cache: &mut GlyphPrepCache,
         run: &GlyphRunRef<'_>,
+        font: FontRef<'_>,
         glyphs: &[Glyph],
     ) -> Result<(), Error> {
         let bitmap_run = self
             .uploads
             .as_ref()
-            .and_then(|_| FontRef::from_index(run.font.data.as_ref(), run.font.index).ok())
-            .and_then(|font| BitmapGlyphRun::new(run, font));
+            .and_then(|_| BitmapGlyphRun::new(run, font));
 
         let mut start = 0;
         if let Some(bitmap_run) = bitmap_run {

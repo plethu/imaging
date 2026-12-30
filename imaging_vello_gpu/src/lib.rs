@@ -237,6 +237,7 @@ use imaging::render::{
 pub use imaging_wgpu::wgpu;
 use imaging_wgpu::{TextureRenderer, TextureViewTarget};
 use imaging_wgpu::{TextureRendererError, TextureTargetError};
+use skrifa::raw::ReadError;
 use std::sync::Arc;
 pub use vello_gpu;
 use vello_gpu::{
@@ -265,6 +266,8 @@ pub enum Error {
     UnboundImage(imaging::ExternalImage),
     /// The source failed shared paint validation.
     InvalidSource(ValidateError),
+    /// The glyph run's font data or font index could not be read.
+    InvalidFont(ReadError),
     /// The requested dimensions differ from the render target texture's dimensions.
     InvalidTargetDimensions,
     /// A color or depth attachment is incompatible with the Vello GPU renderer.
@@ -300,6 +303,7 @@ impl core::fmt::Display for Error {
                 image.height()
             ),
             Self::InvalidSource(err) => core::fmt::Display::fmt(err, f),
+            Self::InvalidFont(err) => write!(f, "invalid glyph run font: {err}"),
             Self::InvalidTargetDimensions => {
                 f.write_str("render dimensions must match the target texture")
             }
@@ -332,6 +336,7 @@ impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidSource(error) => Some(error),
+            Self::InvalidFont(error) => Some(error),
             Self::Target(error) => Some(error),
             Self::Pattern(error) => Some(error),
             Self::Render(error) => Some(error),
