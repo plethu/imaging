@@ -333,12 +333,10 @@ impl<'a> VelloGpuSceneSink<'a> {
             self.set_error_once(Error::UnsupportedGlyphBlend);
             return;
         }
-        let font = match FontRef::from_index(glyph_run.font.data.as_ref(), glyph_run.font.index) {
-            Ok(font) => font,
-            Err(error) => {
-                self.set_error_once(Error::InvalidFont(error));
-                return;
-            }
+        let Ok(font) = FontRef::from_index(glyph_run.font.data.as_ref(), glyph_run.font.index)
+        else {
+            self.set_error_once(Error::InvalidFont);
+            return;
         };
         let Some(paint) = self.brush_to_paint(
             glyph_run.brush,
@@ -936,9 +934,7 @@ mod tests {
         );
         assert!(matches!(
             record_glyph_with_font(&font),
-            Err(Error::InvalidFont(
-                skrifa::raw::ReadError::InvalidCollectionIndex(1)
-            ))
+            Err(Error::InvalidFont)
         ));
     }
 
@@ -947,7 +943,7 @@ mod tests {
         let font = peniko::FontData::new(Blob::new(Arc::new([])), 0);
         assert!(matches!(
             record_glyph_with_font(&font),
-            Err(Error::InvalidFont(_))
+            Err(Error::InvalidFont)
         ));
     }
 
