@@ -7,15 +7,18 @@
 //! only, and panics on the pixmap that Glifo hands it otherwise. Here it is uploaded as an image.
 
 use crate::Error;
-use crate::image_registry::{ImageTexture, ImageUploadSession};
+use crate::bitmap_glyphs::BitmapGlyphRun;
+use crate::image_registry::{ImageTexture, ImageTextureBinding, ImageUploadSession};
 use core::ops::RangeInclusive;
 use glifo::{
     AtlasCacher, AtlasPaint, AtlasSlot, DrawSink, Glyph, GlyphPrepCache, GlyphRenderError,
     GlyphRenderer, GlyphRun, GlyphRunBackend,
 };
-use kurbo::{Affine, BezPath, Rect};
+use imaging::{GlyphRunRef, GlyphStyle};
+use imaging_vello_cpu::can_leave_blank;
+use kurbo::{Affine, BezPath, Diagonal2, Rect};
 use peniko::color::{AlphaColor, Srgb};
-use peniko::{BlendMode, Color, FontData};
+use peniko::{BlendMode, Color, FontData, ImageSampler};
 use skrifa::{FontRef, MetadataProvider as _};
 use std::sync::Arc;
 use vello_common::paint::{Image, ImageSource, PaintType, Tint};
@@ -49,6 +52,101 @@ impl<'a, 'b> GlyphScene<'a, 'b> {
         }
     }
 
+    pub(crate) fn draw_run(
+        &mut self,
+        cache: &mut GlyphPrepCache,
+        run: &GlyphRunRef<'_>,
+        glyphs: &[Glyph],
+    ) -> Result<(), Error> {
+        let bitmap_run = self
+            .uploads
+            .as_ref()
+            .and_then(|_| FontRef::from_index(run.font.data.as_ref(), run.font.index).ok())
+            .and_then(|font| BitmapGlyphRun::new(run, font));
+
+        let mut start = 0;
+        if let Some(bitmap_run) = bitmap_run {
+            for (index, &glyph) in glyphs.iter().enumerate() {
+                let Some((key, bitmap, png)) = bitmap_run.png(glyph) else {
+                    continue;
+                };
+                let Some(uploads) = &mut self.uploads else {
+                    break;
+                };
+                let Some(texture) = uploads.resolve_bitmap(key, png)? else {
+                    // Let Glifo try the outline if the PNG cannot be decoded.
+                    continue;
+                };
+                if let Err(skipped) = self.draw_glifo_glyphs(cache, run, &glyphs[start..index])
+                    && !can_leave_blank(&skipped, run.font, glyphs)
+                {
+                    return Err(Error::Internal("glyph rendering failed"));
+                }
+                let ImageTextureBinding::View(view) = &texture.binding else {
+                    unreachable!("bitmap glyphs are uploaded as texture views");
+                };
+                let size = view.texture().size();
+                self.draw_bitmap(
+                    texture,
+                    bitmap_run.transform(glyph, &bitmap, size.height),
+                    Rect::new(0.0, 0.0, size.width.into(), size.height.into()),
+                );
+                start = index + 1;
+            }
+        }
+        if let Err(skipped) = self.draw_glifo_glyphs(cache, run, &glyphs[start..])
+            && !can_leave_blank(&skipped, run.font, glyphs)
+        {
+            return Err(Error::Internal("glyph rendering failed"));
+        }
+        Ok(())
+    }
+
+    fn draw_glifo_glyphs(
+        &mut self,
+        cache: &mut GlyphPrepCache,
+        run: &GlyphRunRef<'_>,
+        glyphs: &[Glyph],
+    ) -> Result<(), GlyphRenderError> {
+        if glyphs.is_empty() {
+            return Ok(());
+        }
+        let builder = glifo::GlyphRunBuilder::new(
+            run.font.clone(),
+            run.transform,
+            run.brush_transform.unwrap_or(Affine::IDENTITY),
+            UncachedGlyphBackend { scene: self, cache },
+        )
+        .font_size(run.font_size)
+        .font_embolden(glifo::FontEmbolden::new(Diagonal2::new(
+            run.font_embolden.x,
+            run.font_embolden.y,
+        )))
+        .hint(run.pixel_snap.hints())
+        .normalized_coords(run.normalized_coords);
+        let builder = if let Some(transform) = run.glyph_transform {
+            builder.glyph_transform(transform)
+        } else {
+            builder
+        };
+        match run.style {
+            GlyphStyle::Fill => builder.fill_glyphs(glyphs.iter().copied()),
+            GlyphStyle::Stroke(_) => builder.stroke_glyphs(glyphs.iter().copied()),
+        }
+    }
+
+    fn draw_bitmap(&mut self, texture: Arc<ImageTexture>, transform: Affine, rect: Rect) {
+        let state = GlyphRenderer::save_state(self.scene);
+        self.scene.set_transform(transform);
+        self.scene.set_paint(Image {
+            image: texture.source(),
+            sampler: ImageSampler::default(),
+        });
+        self.scene.fill_rect(&rect);
+        GlyphRenderer::restore_state(self.scene, state);
+        self.textures.push(texture);
+    }
+
     /// The textures that the scene needs to be rendered.
     pub(crate) fn finish(self) -> Result<Vec<Arc<ImageTexture>>, Error> {
         self.error.map_or(Ok(self.textures), Err)
@@ -67,9 +165,9 @@ impl<'a, 'b> GlyphScene<'a, 'b> {
 }
 
 /// Draws glyph runs into a [`GlyphScene`], with a cache of its caller's.
-pub(crate) struct UncachedGlyphBackend<'a, 'b, 'c> {
-    pub(crate) scene: &'a mut GlyphScene<'b, 'c>,
-    pub(crate) cache: &'a mut GlyphPrepCache,
+struct UncachedGlyphBackend<'a, 'b, 'c> {
+    scene: &'a mut GlyphScene<'b, 'c>,
+    cache: &'a mut GlyphPrepCache,
 }
 
 impl<'a> GlyphRunBackend<'a> for UncachedGlyphBackend<'a, '_, '_> {

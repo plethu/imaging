@@ -1,10 +1,11 @@
 // Copyright 2026 the Imaging Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::Error;
+use crate::{Error, bitmap_glyphs::BitmapGlyphKey};
 use imaging::render::ImageDataKey;
 use peniko::ImageData;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
 use std::sync::Arc;
 use vello_common::TextureId;
 use vello_common::paint::{ImageSource, TextureRegion};
@@ -39,6 +40,8 @@ pub(crate) struct ImageRegistry {
     live: VecDeque<RegisteredImage>,
     bytes_used: u64,
     max_bytes: u64,
+    #[cfg(test)]
+    pub(crate) bitmap_decodes: usize,
 }
 
 impl Default for ImageRegistry {
@@ -54,6 +57,8 @@ impl ImageRegistry {
             live: VecDeque::new(),
             bytes_used: 0,
             max_bytes,
+            #[cfg(test)]
+            bitmap_decodes: 0,
         }
     }
 
@@ -78,12 +83,19 @@ impl ImageRegistry {
             device,
             queue,
             pending: Vec::new(),
+            pending_keys: HashMap::new(),
         }
     }
 
     fn evict_unused(&mut self, target_bytes: u64) {
+        if self.bytes_used <= target_bytes {
+            return;
+        }
         self.live.retain(|image| {
-            if self.bytes_used > target_bytes && Arc::strong_count(&image.texture) == 1 {
+            // Bitmap textures can leave the cache while encoded scenes still own them.
+            let evictable =
+                matches!(image.key, ImageKey::Bitmap(_)) || Arc::strong_count(&image.texture) == 1;
+            if self.bytes_used > target_bytes && evictable {
                 self.bytes_used -= image.bytes;
                 false
             } else {
@@ -107,19 +119,13 @@ pub(crate) struct ImageUploadSession<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     pending: Vec<PendingImage>,
+    pending_keys: HashMap<ImageKey, usize>,
 }
 
 impl ImageUploadSession<'_> {
     pub(crate) fn resolve_image(&mut self, data: &ImageData) -> Result<Arc<ImageTexture>, Error> {
-        let key = ImageDataKey::from(data);
-        let mut pending = self.pending.iter();
-        if let Some(image) = pending.find(|image| image.key.as_ref() == Some(&key)) {
-            return Ok(Arc::clone(&image.texture));
-        }
-        if let Some(index) = self.registry.live.iter().position(|image| image.key == key) {
-            let image = self.registry.live.remove(index).unwrap();
-            let texture = Arc::clone(&image.texture);
-            self.registry.live.push_back(image);
+        let key = ImageKey::Image(ImageDataKey::from(data));
+        if let Some(texture) = self.cached(key) {
             return Ok(texture);
         }
 
@@ -135,6 +141,42 @@ impl ImageUploadSession<'_> {
             unreachable!("peniko image conversion always produces a pixmap");
         };
         self.upload(Some(key), pixmap)
+    }
+
+    pub(crate) fn resolve_bitmap(
+        &mut self,
+        key: BitmapGlyphKey,
+        png: &[u8],
+    ) -> Result<Option<Arc<ImageTexture>>, Error> {
+        let key = ImageKey::Bitmap(key);
+        if let Some(texture) = self.cached(key) {
+            return Ok(Some(texture));
+        }
+
+        #[cfg(test)]
+        {
+            self.registry.bitmap_decodes += 1;
+        }
+        let Ok(pixmap) = Pixmap::from_png(Cursor::new(png)) else {
+            return Ok(None);
+        };
+        self.upload(Some(key), Arc::new(pixmap)).map(Some)
+    }
+
+    fn cached(&mut self, key: ImageKey) -> Option<Arc<ImageTexture>> {
+        if let Some(&index) = self.pending_keys.get(&key) {
+            return Some(Arc::clone(&self.pending[index].texture));
+        }
+
+        let live = &mut self.registry.live;
+        if let Some(image) = live.back().filter(|image| image.key == key) {
+            return Some(Arc::clone(&image.texture));
+        }
+        let index = live.iter().rposition(|image| image.key == key)?;
+        let image = live.remove(index)?;
+        let texture = Arc::clone(&image.texture);
+        live.push_back(image);
+        Some(texture)
     }
 
     /// Upload pixels that no later scene will ask for.
@@ -156,7 +198,7 @@ impl ImageUploadSession<'_> {
 
     fn upload(
         &mut self,
-        key: Option<ImageDataKey>,
+        key: Option<ImageKey>,
         pixmap: Arc<Pixmap>,
     ) -> Result<Arc<ImageTexture>, Error> {
         let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
@@ -182,6 +224,9 @@ impl ImageUploadSession<'_> {
             ),
             may_have_transparency: pixmap.may_have_transparency(),
         });
+        if let Some(key) = key {
+            self.pending_keys.insert(key, self.pending.len());
+        }
         self.pending.push(PendingImage {
             key,
             texture: Arc::clone(&texture),
@@ -196,6 +241,7 @@ impl ImageUploadSession<'_> {
         if self.pending.is_empty() {
             return;
         }
+        let mut uploaded_bitmap = false;
         for image in self.pending {
             let size = image.target.size();
             self.queue.write_texture(
@@ -210,6 +256,12 @@ impl ImageUploadSession<'_> {
             );
             if let Some(key) = image.key {
                 let bytes = u64::from(size.width) * u64::from(size.height) * 4;
+                if matches!(key, ImageKey::Bitmap(_)) {
+                    if bytes > self.registry.max_bytes {
+                        continue;
+                    }
+                    uploaded_bitmap = true;
+                }
                 self.registry.bytes_used += bytes;
                 self.registry.live.push_back(RegisteredImage {
                     key,
@@ -219,21 +271,30 @@ impl ImageUploadSession<'_> {
             }
         }
         self.queue.submit([]);
+        if uploaded_bitmap {
+            self.registry.evict_unused(self.registry.max_bytes);
+        }
     }
 }
 
 #[derive(Debug)]
 struct PendingImage {
     /// `None` if the image isn't to be found again.
-    key: Option<ImageDataKey>,
+    key: Option<ImageKey>,
     texture: Arc<ImageTexture>,
     pixmap: Arc<Pixmap>,
     target: wgpu::Texture,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ImageKey {
+    Image(ImageDataKey),
+    Bitmap(BitmapGlyphKey),
+}
+
 #[derive(Debug)]
 struct RegisteredImage {
-    key: ImageDataKey,
+    key: ImageKey,
     texture: Arc<ImageTexture>,
     bytes: u64,
 }
