@@ -219,6 +219,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
+mod bitmap_glyphs;
 mod image_registry;
 mod luminance;
 mod scene;
@@ -519,10 +520,10 @@ impl VelloGpuRenderer {
         self.state.tolerance = tolerance;
     }
 
-    /// Release unused uploaded images from the cache.
+    /// Release unused uploaded images and cached bitmap glyphs.
     ///
     /// Images referenced by encoded scenes stay alive until those scenes are reset or dropped.
-    /// Call this again afterwards to release their cached allocations immediately.
+    /// Call this again afterwards to release any remaining cached inline images.
     pub fn clear_cached_images(&mut self) {
         self.state.image_registry.clear();
     }
@@ -1167,6 +1168,106 @@ mod tests {
         assert!(draw(&[FACE, JOINER]).iter().all(|&channel| channel == 0));
     }
 
+    fn emoji_font() -> peniko::FontData {
+        let data = include_bytes!("../../test_assets/fonts/NotoColorEmoji-test.ttf");
+        peniko::FontData::new(Blob::new(Arc::new(data)), 0)
+    }
+
+    #[test]
+    fn repeated_bitmap_glyph_decodes_and_uploads_once() {
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+        let font = emoji_font();
+        let glyph = imaging::record::Glyph {
+            id: 2,
+            x: 0.0,
+            y: 0.0,
+        };
+        let mut drawing = Scene::new();
+        let mut painter = Painter::new(&mut drawing);
+        painter
+            .glyphs(&font, Color::BLACK)
+            .font_size(24.0)
+            .transform(kurbo::Affine::translate((4.0, 22.0)))
+            .fill_glyphs(core::iter::repeat_n(glyph, 100));
+        painter
+            .glyphs(&font, Color::BLACK)
+            .font_size(32.0)
+            .transform(kurbo::Affine::translate((40.0, 29.0)))
+            .fill_glyphs([glyph]);
+
+        let first = renderer.encode_scene(&drawing, 80, 40).unwrap();
+        assert_eq!(renderer.state.image_registry.bitmap_decodes, 1);
+        assert_eq!(first.images.len(), 1);
+        let texture = first.images.values().next().unwrap();
+        let ImageTextureBinding::View(view) = &texture.binding else {
+            panic!("bitmap glyphs use uploaded image textures");
+        };
+        assert!(
+            view.texture().width() > 128,
+            "exercise the image path above the atlas limit"
+        );
+        let expected = renderer.render(&first, 80, 40).unwrap().data;
+        let (rows, remainder) = expected.as_chunks::<{ 4 * 80 }>();
+        assert!(remainder.is_empty());
+        assert!(
+            rows.iter()
+                .any(|row| row[..4 * 40].iter().any(|&value| value > 0))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row[4 * 40..].iter().any(|&value| value > 0))
+        );
+
+        let first_texture_id = texture.id;
+        drop(first);
+        let second = renderer.encode_scene(&drawing, 80, 40).unwrap();
+        assert_eq!(renderer.state.image_registry.bitmap_decodes, 1);
+        assert_eq!(second.images.len(), 1);
+        assert!(second.images.contains_key(&first_texture_id));
+        assert_eq!(renderer.render(&second, 80, 40).unwrap().data, expected);
+    }
+
+    #[test]
+    fn bitmap_cache_evicts_within_budget_and_retained_scenes_still_draw() {
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+        const GLYPH_BYTES: u64 = 136 * 128 * 4;
+        renderer.state.image_registry = ImageRegistry::new(GLYPH_BYTES);
+        let font = emoji_font();
+        let encode = |renderer: &mut VelloGpuRenderer, id| {
+            let mut drawing = Scene::new();
+            Painter::new(&mut drawing)
+                .glyphs(&font, Color::BLACK)
+                .font_size(24.0)
+                .transform(kurbo::Affine::translate((4.0, 22.0)))
+                .fill_glyphs([imaging::record::Glyph { id, x: 0.0, y: 0.0 }]);
+            renderer.encode_scene(&drawing, 32, 32).unwrap()
+        };
+
+        let fire = encode(&mut renderer, 2);
+        let fire_pixels = renderer.render(&fire, 32, 32).unwrap().data;
+        assert!(fire_pixels.iter().any(|&value| value > 0));
+        assert_eq!(renderer.state.image_registry.bytes_used(), GLYPH_BYTES);
+
+        let face = encode(&mut renderer, 3);
+        assert_eq!(renderer.state.image_registry.bytes_used(), GLYPH_BYTES);
+        assert_eq!(renderer.state.image_registry.bitmap_decodes, 2);
+        assert_ne!(renderer.render(&face, 32, 32).unwrap().data, fire_pixels);
+        assert_eq!(renderer.render(&fire, 32, 32).unwrap().data, fire_pixels);
+
+        let fire_again = encode(&mut renderer, 2);
+        assert_eq!(renderer.state.image_registry.bitmap_decodes, 3);
+        assert_eq!(renderer.state.image_registry.bytes_used(), GLYPH_BYTES);
+        assert_ne!(fire.images.keys().next(), fire_again.images.keys().next());
+        assert_eq!(
+            renderer.render(&fire_again, 32, 32).unwrap().data,
+            fire_pixels
+        );
+    }
+
     #[test]
     fn bitmap_glyphs_match_vello_cpu_under_every_transform() {
         use imaging::GlyphPixelSnap;
@@ -1181,10 +1282,10 @@ mod tests {
             return;
         };
         let mut reference = VelloCpuRenderer::new(SIZE, SIZE).unwrap();
-        let data = include_bytes!("../../test_assets/fonts/NotoColorEmoji-test.ttf");
-        let font = peniko::FontData::new(Blob::new(Arc::new(data)), 0);
+        let font = emoji_font();
         for (transform, glyph_transform) in [
             (Affine::IDENTITY, None),
+            (Affine::scale(1.25), None),
             (Affine::rotate(1.0), None),
             (Affine::FLIP_Y, None),
             (Affine::skew(-0.3, 0.0), None),
@@ -1214,8 +1315,7 @@ mod tests {
                 "{largest} under {transform:?} {glyph_transform:?}"
             );
         }
-        // A bitmap is decoded anew for each scene, so none may be kept for the next one.
-        assert_eq!(renderer.state.image_registry.bytes_used(), 0);
+        assert_eq!(renderer.state.image_registry.bitmap_decodes, 1);
     }
 
     #[test]

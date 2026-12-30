@@ -16,9 +16,10 @@ imaging = { features = ["std"], workspace = true }
 imaging_vello_cpu = { features = ["std"], workspace = true }
 imaging_wgpu = { default-features = false, workspace = true }
 kurbo = { default-features = true, workspace = true }
+num-traits = "0.2.19"
 peniko = { default-features = true, workspace = true }
 skrifa = "0.50.0"
-vello_common = { default-features = true, workspace = true }
+vello_common = { default-features = true, features = ["png"], workspace = true }
 vello_gpu = { features = ["all_shader_features", "text", "wgpu"], workspace = true }
 wgpu = { features = [
     "std",

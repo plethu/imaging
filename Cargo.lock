@@ -1502,6 +1502,7 @@ dependencies = [
  "imaging_vello_cpu",
  "imaging_wgpu",
  "kurbo",
+ "num-traits",
  "peniko",
  "pollster",
  "skrifa 0.50.0",

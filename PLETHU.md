@@ -12,8 +12,9 @@ of one revision don't match those of another, or of crates.io.
 
 `imaging_vello_gpu` uploads the glyphs that a font keeps as bitmaps, such as the emoji of Noto Color
 Emoji and Apple Color Emoji, and draws them as images. Vello GPU panics on them otherwise. A sink
-without a renderer reports `UnsupportedImageBrush`, as for any image. A bitmap is decoded and uploaded
-anew each time it is drawn, also twice in one scene.
+without a renderer reports `UnsupportedImageBrush`, as for any image. Draws of the same font glyph and
+strike share a decode and upload. The renderer keeps these textures within its image cache budget,
+and encoded scenes keep the textures they use even after eviction.
 
 Neither Vello backend refuses a scene for a glyph that the font has nothing to draw for, such as a
 joiner in an emoji font, or for a damaged bitmap: it is left blank. A glyph that the font doesn't have

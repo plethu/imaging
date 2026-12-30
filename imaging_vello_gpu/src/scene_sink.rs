@@ -6,7 +6,7 @@ use crate::{
     VelloGpuRenderer, VelloGpuScene,
     image_registry::{ImageTexture, ImageUploadSession},
     luminance::LuminanceMask,
-    uncached_glyphs::{GlyphScene, UncachedGlyphBackend, has_bitmaps},
+    uncached_glyphs::{GlyphScene, has_bitmaps},
 };
 use glifo::Glyph as VelloGlyph;
 use imaging::{
@@ -388,32 +388,11 @@ impl<'a> VelloGpuSceneSink<'a> {
                     SceneSinkResources::Borrowed(_) => &mut cache_for_run,
                 };
                 let mut scene = GlyphScene::new(self.scene, self.image_upload.as_mut());
-                let builder = glifo::GlyphRunBuilder::new(
-                    glyph_run.font.clone(),
-                    glyph_run.transform,
-                    glyph_run.brush_transform.unwrap_or(Affine::IDENTITY),
-                    UncachedGlyphBackend {
-                        scene: &mut scene,
-                        cache,
-                    },
-                )
-                .font_size(glyph_run.font_size)
-                .font_embolden(glifo::FontEmbolden::new(kurbo::Diagonal2::new(
-                    glyph_run.font_embolden.x,
-                    glyph_run.font_embolden.y,
-                )))
-                .hint(glyph_run.pixel_snap.hints())
-                .normalized_coords(glyph_run.normalized_coords);
-                let builder = if let Some(transform) = glyph_run.glyph_transform {
-                    builder.glyph_transform(transform)
-                } else {
-                    builder
-                };
-                let result = match glyph_run.style {
-                    GlyphStyle::Fill => builder.fill_glyphs(glyphs.iter().copied()),
-                    GlyphStyle::Stroke(_) => builder.stroke_glyphs(glyphs.iter().copied()),
-                };
-                match scene.finish() {
+                let result = scene.draw_run(cache, &glyph_run, &glyphs);
+                match scene
+                    .finish()
+                    .and_then(|textures| result.map(|()| textures))
+                {
                     Ok(textures) => {
                         for texture in textures {
                             self.retain_texture(texture);
@@ -421,7 +400,7 @@ impl<'a> VelloGpuSceneSink<'a> {
                     }
                     Err(error) => self.set_error_once(error),
                 }
-                result
+                return;
             }
         };
         if result.is_err_and(|skipped| !can_leave_blank(&skipped, glyph_run.font, &glyphs)) {
