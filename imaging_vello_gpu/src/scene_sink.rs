@@ -6,7 +6,7 @@ use crate::{
     VelloGpuRenderer, VelloGpuScene,
     image_registry::{ImageTexture, ImageUploadSession},
     luminance::LuminanceMask,
-    uncached_glyphs::{GlyphScene, has_bitmaps},
+    uncached_glyphs::GlyphScene,
 };
 use glifo::Glyph as VelloGlyph;
 use imaging::{
@@ -17,6 +17,7 @@ use imaging::{
 use imaging_vello_cpu::{FilterLayer, can_leave_blank, filter_layers};
 use kurbo::{Affine, Shape as _};
 use peniko::{Brush, ImageBrush};
+use skrifa::{FontRef, MetadataProvider as _};
 use std::collections::HashMap;
 use std::sync::Arc;
 use vello_common::TextureId;
@@ -332,6 +333,11 @@ impl<'a> VelloGpuSceneSink<'a> {
             self.set_error_once(Error::UnsupportedGlyphBlend);
             return;
         }
+        let Ok(font) = FontRef::from_index(glyph_run.font.data.as_ref(), glyph_run.font.index)
+        else {
+            self.set_error_once(Error::InvalidFont);
+            return;
+        };
         let Some(paint) = self.brush_to_paint(
             glyph_run.brush,
             glyph_run.transform,
@@ -360,7 +366,7 @@ impl<'a> VelloGpuSceneSink<'a> {
             GlyphStyle::Stroke(stroke) => self.scene.set_stroke(stroke.clone()),
         }
         let result = match &mut self.resources {
-            SceneSinkResources::Borrowed(resources) if !has_bitmaps(glyph_run.font) => {
+            SceneSinkResources::Borrowed(resources) if font.bitmap_strikes().format().is_none() => {
                 let builder = self
                     .scene
                     .glyph_run(resources, glyph_run.font)
@@ -388,7 +394,7 @@ impl<'a> VelloGpuSceneSink<'a> {
                     SceneSinkResources::Borrowed(_) => &mut cache_for_run,
                 };
                 let mut scene = GlyphScene::new(self.scene, self.image_upload.as_mut());
-                let result = scene.draw_run(cache, &glyph_run, &glyphs);
+                let result = scene.draw_run(cache, &glyph_run, font, &glyphs);
                 match scene
                     .finish()
                     .and_then(|textures| result.map(|()| textures))
@@ -916,6 +922,42 @@ mod tests {
         }));
         sink.fill(FillRef::new(kurbo::Rect::new(0.0, 0.0, 8.0, 8.0), &image));
         assert!(matches!(sink.finish(), Err(Error::UnsupportedImageBrush)));
+    }
+
+    #[test]
+    fn scene_sink_reports_out_of_range_font_index() {
+        let font = peniko::FontData::new(
+            Blob::new(Arc::new(include_bytes!(
+                "../../test_assets/fonts/NotoSans-Regular.ttf"
+            ))),
+            1,
+        );
+        assert!(matches!(
+            record_glyph_with_font(&font),
+            Err(Error::InvalidFont)
+        ));
+    }
+
+    #[test]
+    fn scene_sink_reports_invalid_font_data() {
+        let font = peniko::FontData::new(Blob::new(Arc::new([])), 0);
+        assert!(matches!(
+            record_glyph_with_font(&font),
+            Err(Error::InvalidFont)
+        ));
+    }
+
+    fn record_glyph_with_font(font: &peniko::FontData) -> Result<(), Error> {
+        let mut scene = VelloGpuScene::new(32, 32).unwrap();
+        let mut sink = VelloGpuSceneSink::new(&mut scene);
+        imaging::Painter::new(&mut sink)
+            .glyphs(font, peniko::Color::BLACK)
+            .fill_glyphs([record::Glyph {
+                id: 0,
+                x: 0.0,
+                y: 0.0,
+            }]);
+        sink.finish()
     }
 
     #[test]

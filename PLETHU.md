@@ -19,3 +19,8 @@ and encoded scenes keep the textures they use even after eviction.
 Neither Vello backend refuses a scene for a glyph that the font has nothing to draw for, such as a
 joiner in an emoji font, or for a damaged bitmap: it is left blank. A glyph that the font doesn't have
 is still an error, and so is a PNG for `imaging_vello_cpu` without `std`, which can't read one.
+
+## Font data and indices
+
+Both Vello backends check that a glyph run's font can be read at the given index before passing it to
+Glifo. Unreadable font data and out-of-range indices return `Error::InvalidFont`.

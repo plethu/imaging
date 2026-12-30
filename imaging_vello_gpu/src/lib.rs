@@ -265,6 +265,8 @@ pub enum Error {
     UnboundImage(imaging::ExternalImage),
     /// The source failed shared paint validation.
     InvalidSource(ValidateError),
+    /// The glyph run's font data or font index could not be read.
+    InvalidFont,
     /// The requested dimensions differ from the render target texture's dimensions.
     InvalidTargetDimensions,
     /// A color or depth attachment is incompatible with the Vello GPU renderer.
@@ -300,6 +302,7 @@ impl core::fmt::Display for Error {
                 image.height()
             ),
             Self::InvalidSource(err) => core::fmt::Display::fmt(err, f),
+            Self::InvalidFont => f.write_str("glyph run font data or index is invalid"),
             Self::InvalidTargetDimensions => {
                 f.write_str("render dimensions must match the target texture")
             }

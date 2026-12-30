@@ -110,6 +110,8 @@ pub enum Error {
     DimensionsTooLarge,
     /// The source failed shared paint validation.
     InvalidSource(ValidateError),
+    /// The glyph run's font data or font index could not be read.
+    InvalidFont,
     /// This renderer cannot sample externally bound images.
     UnsupportedExternalImage,
     /// A filter configuration could not be translated.
@@ -126,6 +128,7 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidSource(err) => core::fmt::Display::fmt(err, f),
+            Self::InvalidFont => f.write_str("glyph run font data or index is invalid"),
             Self::UnsupportedExternalImage => {
                 core::fmt::Display::fmt(&RenderUnsupportedError::ExternalImage, f)
             }
@@ -522,6 +525,10 @@ impl VelloCpuRenderer {
         mut glyph_run: GlyphRunRef<'_>,
         glyphs: &mut dyn Iterator<Item = imaging::record::Glyph>,
     ) {
+        if FontRef::from_index(glyph_run.font.data.as_ref(), glyph_run.font.index).is_err() {
+            self.set_error_once(Error::InvalidFont);
+            return;
+        }
         let Some(paint) = self.brush_to_paint(
             glyph_run.brush,
             glyph_run.transform,
@@ -1452,6 +1459,41 @@ mod tests {
         let image = renderer.render_scene(&scene, 64, 64).unwrap();
         assert_eq!(image.width, 64);
         assert_eq!(image.height, 64);
+    }
+
+    #[test]
+    fn render_reports_out_of_range_font_index() {
+        let font = FontData::new(
+            peniko::Blob::new(Arc::new(include_bytes!(
+                "../../test_assets/fonts/NotoSans-Regular.ttf"
+            ))),
+            1,
+        );
+        assert!(matches!(
+            render_glyph_with_font(&font),
+            Err(Error::InvalidFont)
+        ));
+    }
+
+    #[test]
+    fn render_reports_invalid_font_data() {
+        let font = FontData::new(peniko::Blob::new(Arc::new([])), 0);
+        assert!(matches!(
+            render_glyph_with_font(&font),
+            Err(Error::InvalidFont)
+        ));
+    }
+
+    fn render_glyph_with_font(font: &FontData) -> Result<(), Error> {
+        let mut renderer = VelloCpuRenderer::new(32, 32).unwrap();
+        Painter::new(&mut renderer)
+            .glyphs(font, Color::BLACK)
+            .fill_glyphs([imaging::record::Glyph {
+                id: 0,
+                x: 0.0,
+                y: 0.0,
+            }]);
+        renderer.finish().map(|_| ())
     }
 
     #[test]
