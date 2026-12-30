@@ -65,7 +65,6 @@ impl<'a, 'b> GlyphScene<'a, 'b> {
             .and_then(|font| BitmapGlyphRun::new(run, font));
 
         let mut start = 0;
-        let mut first_error = None;
         if let Some(bitmap_run) = bitmap_run {
             for (index, &glyph) in glyphs.iter().enumerate() {
                 let Some((key, bitmap, png)) = bitmap_run.png(glyph) else {
@@ -78,8 +77,11 @@ impl<'a, 'b> GlyphScene<'a, 'b> {
                     // Let Glifo try the outline if the PNG cannot be decoded.
                     continue;
                 };
-                let result = self.draw_glifo_glyphs(cache, run, &glyphs[start..index]);
-                first_error = first_error.or_else(|| result.err());
+                if let Err(skipped) = self.draw_glifo_glyphs(cache, run, &glyphs[start..index])
+                    && !can_leave_blank(&skipped, run.font, glyphs)
+                {
+                    return Err(Error::Internal("glyph rendering failed"));
+                }
                 let ImageTextureBinding::View(view) = &texture.binding else {
                     unreachable!("bitmap glyphs are uploaded as texture views");
                 };
@@ -92,10 +94,8 @@ impl<'a, 'b> GlyphScene<'a, 'b> {
                 start = index + 1;
             }
         }
-        let result = self.draw_glifo_glyphs(cache, run, &glyphs[start..]);
-        if first_error
-            .or_else(|| result.err())
-            .is_some_and(|skipped| !can_leave_blank(&skipped, run.font, glyphs))
+        if let Err(skipped) = self.draw_glifo_glyphs(cache, run, &glyphs[start..])
+            && !can_leave_blank(&skipped, run.font, glyphs)
         {
             return Err(Error::Internal("glyph rendering failed"));
         }

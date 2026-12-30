@@ -39,6 +39,9 @@ impl<'a> BitmapGlyphRun<'a> {
         let strikes = font.bitmap_strikes();
         let format = strikes.format()?;
         let upem = f32::from(font.head().ok()?.units_per_em());
+        if upem <= 0.0 {
+            return None;
+        }
         let is_apple_color_emoji = format == BitmapFormat::Sbix
             && font
                 .localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME)
@@ -68,6 +71,9 @@ impl<'a> BitmapGlyphRun<'a> {
         let bitmap = self
             .strikes
             .glyph_for_size(Size::new(self.font_size), glyph_id)?;
+        if bitmap.ppem_x <= 0.0 || bitmap.ppem_y <= 0.0 {
+            return None;
+        }
         let BitmapData::Png(png) = bitmap.data else {
             return None;
         };
